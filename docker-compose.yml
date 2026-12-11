@@ -1,0 +1,19 @@
+services:
+  seedbox:
+    build: .
+    image: seedbox:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - seedbox-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  seedbox-data:

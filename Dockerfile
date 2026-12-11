@@ -12,6 +12,6 @@ USER seedbox
 VOLUME ["/data"]
 EXPOSE 8080
 
-ENV SEEDBOX_DATA=/data SEEDBOX_PORT=8080
+ENV SEEDBOX_DATA=/data SEEDBOX_PORT=8080 MALLOC_ARENA_MAX=2
 
 CMD ["python3", "/app/main.py", "--data", "/data", "--host", "0.0.0.0", "--port", "8080"]

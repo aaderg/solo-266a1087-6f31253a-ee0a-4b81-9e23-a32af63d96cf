@@ -58,9 +58,23 @@ touches existing state and never stops the daemon.
   `tmp/`, then commit under a per-torrent lock: rename to
   `data/<file>.<generation>`, fsync, atomic `state.json` replace
   (tmp+fsync+rename), and only then is the success response sent. Startup
-  wipes `tmp/` and deletes generations the committed state does not name,
-  so `kill -9` mid-write plus any number of restarts leaves exactly the
-  acknowledged state.
+  wipes `tmp/`, removes stray `.tmp-*` entries and deletes generations the
+  committed state does not name, so `kill -9` mid-write plus any number of
+  restarts leaves exactly the acknowledged state.
+* **Queries never queue behind writes.** Each commit publishes an
+  immutable snapshot `(piece flags, generations, verified count)`;
+  `GET /torrents` and `status` (including `?pieces=0`) read the snapshot
+  without taking the commit lock and stream batched chunked JSON. File /
+  piece exports take the lock only for the short verify-and-open critical
+  section, then stream lock-free from held fds.
+* **Fast, lean metainfo path.** `torrentmeta.py` fuses strict canonical
+  bencode validation with BEP-3 extraction: a tight marker-driven fast
+  path handles the regular schema (tens of thousands of files in ~0.2 s)
+  and any exotic or malformed input falls back to the full offset-accurate
+  scanner. A compact `meta.json` sidecar (written inside the same atomic
+  registration staging rename) lets restarts rebuild metadata without
+  re-parsing the `.torrent`. State is a compact v2 document (raw piece
+  flags + a flat generation array) instead of 30k record objects.
 * **Slow pulls don't block and see start-of-pull bytes.** Exports open the
   current generation's fds under a short lock, then stream lock-free; a
   concurrent upload swaps in a new inode (the reader keeps the old one),
@@ -68,8 +82,12 @@ touches existing state and never stops the daemon.
   repairs only hold the lock for the commit critical section.
 * **Bounded memory.** Fixed 256 KiB streaming buffers everywhere; forged
   Content-Lengths are rejected before the body is read; metainfo is capped
-  at 32 MiB; piece hashes are kept as one flat bytes object; `/status` is
-  streamed as chunked JSON. Nothing scales with declared lengths.
+  at 32 MiB; piece hashes are kept as one flat bytes object; per-file
+  ranges use compact integer arrays; `/status` is streamed as batched
+  chunked JSON. A glibc arena cap (`MALLOC_ARENA_MAX=2`, set in
+  `main.py` and the image) plus periodic `malloc_trim` keep RSS flat under
+  thread churn. Nothing scales with declared total length beyond the
+  number of pieces/files the metadata itself declares.
 * **Idle volume ≤ 1.2 × total length + 4 MiB.** Payload files are sparse
   (`ftruncate`), only written blocks allocate, old generations are unlinked
   at commit, and `tmp/` is empty at idle. Check with `GET /volume`.
@@ -91,14 +109,39 @@ python3 tools/make_samples.py
 python3 tools/e2e_test.py
 ```
 
+### Large-scale benchmark
+
+`tools/scale_bench.py` reproduces the 6 × 30 000-file scenario (first/last
+file 8 KiB, the rest 16 KiB, 16 KiB pieces — the half-piece shift makes
+every middle file straddle two pieces and every piece span two files):
+
+```sh
+python3 tools/scale_bench.py prepare --corpus /tmp/scale-corpus
+python3 tools/scale_bench.py run --corpus /tmp/scale-corpus \
+    --data /tmp/scale-data --port 18101 --label run
+# against a server left running on the same --data volume:
+python3 tools/scale_bench.py sla --corpus /tmp/scale-corpus \
+    --port 18101 --ih <info-hash> --storm-s 6
+```
+
+`run` registers six torrents, re-imports one, fetches full status four
+times, runs a 12-lane staggered upload of 180 good late-segment files and
+180 piece repairs, then `kill -9` + restart and reports phase timings and
+RSS (sampled VmRSS plus VmHWM). `sla` overlaps a slow verified-file pull
+with a sustained write/repair storm while densely probing
+`/torrents`, `status?pieces=0` and `/volume` (each must return within
+0.5 s with zero failures), and exercises the bad-block → 409 → repair →
+byte-exact recovery cycle. The bench can drive the pristine baseline via
+`--app-dir /tmp/oldapp` for an A/B comparison.
+
 ## Layout
 
 ```
-app/bencode.py      strict canonical bencode parser (iterative, offsets)
-app/torrentmeta.py  BEP-3 metainfo validation
-app/storage.py      volume layout, crash-safe commits, startup recovery
-app/server.py       HTTP API (ThreadingHTTPServer)
-app/main.py         entry point
-tools/              sample generator + end-to-end test
+app/bencode.py      strict canonical bencode encoder + generic parser
+app/torrentmeta.py  BEP-3 validation with fused fast/slow scanner
+app/storage.py      volume layout, compact state/meta cache, crash commits
+app/server.py       HTTP API (ThreadingHTTPServer, lock-free status)
+app/main.py         entry point (arena cap, heap-trim loop)
+tools/              sample generator, e2e test, scale benchmark
 samples/            generated sample corpus
 ```

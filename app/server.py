@@ -42,7 +42,16 @@ class HttpError(Exception):
 
 
 def _json_bytes(obj):
-    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    # ensure_ascii keeps the response pure ASCII even when metainfo names
+    # contain bytes that decoded via surrogateescape (invalid UTF-8): the
+    # JSON stays valid and no response encoding error can turn a registered
+    # torrent or a 400 reason into a 500.
+    return json.dumps(obj, ensure_ascii=True,
+                      separators=(",", ":")).encode("ascii")
+
+
+def _json_compact(obj):
+    return _json_bytes(obj)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -153,14 +162,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(405, "method not allowed")
             if len(rest) >= 2 and rest[0] == "files":
                 want = tuple(rest[1:])
+                want_str = "/".join(want)
                 fi = None
-                for f in st.meta.files:
-                    if f.path == want:
-                        fi = f.index
-                        break
+                path_index = getattr(st.meta, "path_index", None)
+                if path_index is not None:
+                    fi = path_index.get(want_str)
+                if fi is None:
+                    # linear fallback for meta objects without an index
+                    for f in st.meta.files:
+                        if f.path_str == want_str or f.path == want:
+                            fi = f.index
+                            break
                 if fi is None:
                     raise HttpError(404, "unknown file path '%s'"
-                                    % "/".join(want))
+                                    % want_str)
                 if method == "GET":
                     return self._get_file(st, fi)
                 if method == "PUT":
@@ -233,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
         if cl > MAX_TORRENT_BYTES:
             raise HttpError(413, "torrent too large: %d bytes (max %d)"
                             % (cl, MAX_TORRENT_BYTES), close=True)
-        raw = self._read_exact(cl)
+        raw = self.rfile.read(cl)
         if len(raw) < cl:
             raise HttpError(400, "request body truncated: got %d of %d bytes"
                             % (len(raw), cl), close=True)
@@ -261,12 +276,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # --------------------------------------------------------------- status
     def _status(self, st, query):
-        with st.lock:
-            meta = st.meta
-            ok = bytes(st.pieces_ok)  # consistent snapshot, then stream
-            frecs = [(r.gen, r.uploaded) for r in st.frecs]
-            verified = st.verified_count()
-            file_ok = [st.file_verified(i) for i in range(len(meta.files))]
+        meta = st.meta
+        # Immutable snapshot published by commits: no lock taken here, so a
+        # write storm can never stall status queries.
+        ok, gens, verified = st.snap
         want_pieces = query.get("pieces", ["1"])[0] != "0"
 
         self.send_response(200)
@@ -274,8 +287,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
 
-        def w(b):
-            self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n")
+        buf = bytearray()
+        FLUSH_AT = 1 << 16  # batch JSON fragments into ~64 KiB chunks
+
+        def flush_buf():
+            if buf:
+                b = bytes(buf)
+                self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n")
+                buf.clear()
+
+        def emit(frag):
+            buf.extend(frag)
+            if len(buf) >= FLUSH_AT:
+                flush_buf()
 
         head = {
             "info_hash": meta.info_hash_hex,
@@ -286,36 +310,52 @@ class Handler(BaseHTTPRequestHandler):
             "verified_pieces": verified,
             "complete": verified == meta.num_pieces,
         }
-        w(_json_bytes(head)[:-1])  # strip trailing '}', keep object open
-        w(b',"files":[')
+        emit(_json_compact(head)[:-1])  # strip trailing '}', keep object open
+        emit(b',"files":[')
+        # Manual fragment formatting avoids allocating a dict + running the
+        # JSON encoder per file/piece (60k objects per full status).
         for i, f in enumerate(meta.files):
-            fj = {
-                "index": f.index,
-                "path": f.path_str,
-                "length": f.length,
-                "offset": f.offset,
-                "uploaded": frecs[i][1],
-                "generation": frecs[i][0],
-                "verified": file_ok[i],
-                "first_piece": st.franges[i][0],
-                "last_piece": st.franges[i][1],
-            }
-            w((b"," if i else b"") + _json_bytes(fj))
-        w(b']')
+            gen = gens[i]
+            a, b = st.fr_first[i], st.fr_last[i]
+            if a > b:
+                file_ok = True
+            else:
+                file_ok = True
+                for p in range(a, b + 1):
+                    if not ok[p]:
+                        file_ok = False
+                        break
+            path_json = json.dumps(f.path_str, ensure_ascii=True)
+            gen_json = str(gen) if gen else "null"
+            frag = (
+                '{"index":%d,"path":%s,"length":%d,"offset":%d,'
+                '"uploaded":%s,"generation":%s,"verified":%s,'
+                '"first_piece":%d,"last_piece":%d}'
+                % (f.index, path_json, f.length, f.offset,
+                   "true" if gen else "false", gen_json,
+                   "true" if file_ok else "false", a, b)
+            ).encode("ascii")
+            emit((b"," if i else b"") + frag)
+        emit(b']')
         if want_pieces:
-            w(b',"pieces":[')
+            emit(b',"pieces":[')
             pl = meta.piece_length
+            total = meta.total_length
+            sha_hex = meta.pieces.hex()  # one C-level hex conversion
             for p in range(meta.num_pieces):
-                pj = {
-                    "index": p,
-                    "offset": p * pl,
-                    "length": min(pl, meta.total_length - p * pl),
-                    "sha1": meta.piece_hash(p).hex(),
-                    "verified": bool(ok[p]),
-                }
-                w((b"," if p else b"") + _json_bytes(pj))
-            w(b']')
-        w(b'}')
+                poff = p * pl
+                psize = pl if poff + pl <= total else total - poff
+                frag = (
+                    '{"index":%d,"offset":%d,"length":%d,"sha1":"%s",'
+                    '"verified":%s}'
+                    % (p, poff, psize,
+                       sha_hex[p * 40:(p + 1) * 40],
+                       "true" if ok[p] else "false")
+                ).encode("ascii")
+                emit((b"," if p else b"") + frag)
+            emit(b']')
+        emit(b'}')
+        flush_buf()
         self.wfile.write(b"0\r\n\r\n")
 
     # ---------------------------------------------------------------- files
@@ -342,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
         f = st.meta.files[fi]
         with st.lock:
             if not st.file_verified(fi):
-                a, b = st.franges[fi]
+                a, b = st.fr_first[fi], st.fr_last[fi]
                 bad = [p for p in range(a, b + 1) if not st.pieces_ok[p]]
                 raise HttpError(409, "file is not fully verified",
                                 unverified_pieces=bad)
@@ -355,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(f.length))
         self.send_header("Content-Disposition",
                          'attachment; filename="%s"'
-                         % f.path[-1].encode("ascii", "replace").decode())
+                         % f.name.encode("ascii", "replace").decode())
         self.end_headers()
         if fd is None:
             return  # zero-length file

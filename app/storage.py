@@ -3,21 +3,32 @@
 On-disk layout under the data directory:
 
     <data>/torrents/<info_hash_hex>/
-        torrent          raw (canonical) .torrent bytes, written tmp+rename
-        state.json       committed state, written tmp+fsync+rename
+        torrent          raw .torrent bytes (the authoritative metainfo),
+                         written tmp+rename at registration
+        meta.json        compact derived-metainfo cache (same atomic
+                         staging rename); lets restarts avoid re-parsing
+                         tens of thousands of file entries.  A missing or
+                         invalid cache transparently falls back to parsing
+                         `torrent`.
+        state.json       committed piece/generation state, compact JSON v2,
+                         tmp+fsync+rename (legacy v1 is read and upgraded)
         data/<i>.<gen>   payload of declared file <i>, generation <gen>
         tmp/             in-progress upload/repair buffers (wiped on boot)
 
 Crash rules (only acknowledged changes survive restarts):
   * a file upload is streamed to tmp/, hashed, then committed under the
-    torrent lock by rename to data/<i>.<gen+1>, fsync, state commit, and
-    only then is the success response sent; a crash before the state commit
-    leaves an orphan generation that startup cleanup deletes;
+    per-torrent lock: rename to data/<i>.<gen+1>, fsync, state commit,
+    and only then is the success response sent;
   * a piece repair is hash-checked first, then pwritten into the current
-    generation files and committed to state; a crash mid-write leaves the
-    piece marked unverified, which is consistent;
-  * state.json is replaced atomically, so restarts always see either the
-    old or the new committed state.
+    generation files and committed to state;
+  * state.json is replaced atomically, so restarts see either the old or
+    the new committed state;
+  * startup wipes tmp/, removes stray .tmp-* entries and deletes
+    generations the committed state does not name.
+
+Read paths (/status, GET /torrents) use an immutable snapshot published
+after every commit and never take the per-torrent commit lock, so a
+storm of writes cannot block queries.
 """
 
 import base64
@@ -30,8 +41,9 @@ import sys
 import threading
 import time
 import uuid
+from array import array
 
-from torrentmeta import parse_torrent
+from torrentmeta import FileMeta, TorrentMeta, parse_torrent
 
 CHUNK = 1 << 18  # 256 KiB streaming buffer
 
@@ -52,40 +64,111 @@ def _fsync_dir(path):
 def _atomic_write(path, data):
     """Write *data* to *path* atomically (tmp file + fsync + rename)."""
     tmp = os.path.join(os.path.dirname(path), ".tmp-" + uuid.uuid4().hex)
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.rename(tmp, path)
-    _fsync_dir(os.path.dirname(path))
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, path)
+        _fsync_dir(os.path.dirname(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
-class FileRec:
-    __slots__ = ("gen", "uploaded")
+def _remove_tmp_entry(path):
+    """Remove a .tmp-* entry whether it is a file or a directory."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
-    def __init__(self, gen=None, uploaded=False):
-        self.gen = gen          # int generation of data/<i>.<gen>, or None
-        self.uploaded = uploaded  # a full-length upload was committed
+
+def malloc_trim():
+    """Best-effort return of freed glibc heap pages to the OS."""
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------- metainfo cache
+def meta_cache_bytes(meta):
+    """Compact JSON cache of everything needed to serve a torrent."""
+    return json.dumps({
+        "v": 1,
+        "ih": meta.info_hash_hex,
+        "name": meta.name,
+        "pl": meta.piece_length,
+        "single": meta.single,
+        "pieces": base64.b64encode(meta.pieces).decode("ascii"),
+        "files": [[f.path_str, f.length, f.offset] for f in meta.files],
+    }, separators=(",", ":")).encode("ascii")
+
+
+def meta_from_cache(raw):
+    """Rebuild a TorrentMeta from :func:`meta_cache_bytes` output."""
+    c = json.loads(raw.decode("utf-8"))
+    if c.get("v") != 1:
+        raise ValueError("unsupported meta cache version")
+    pieces = base64.b64decode(c["pieces"])
+    if len(pieces) % 20 != 0:
+        raise ValueError("bad cached pieces")
+    flist = c["files"]
+    files = [FileMeta(i, ps, int(ln), int(off))
+             for i, (ps, ln, off) in enumerate(flist)]
+    meta = TorrentMeta()
+    meta.info_hash_hex = c["ih"]
+    meta.info_hash = bytes.fromhex(c["ih"])
+    meta.name = c["name"]
+    meta.piece_length = int(c["pl"])
+    meta.pieces = pieces
+    meta.files = files
+    meta.path_index = {f.path_str: f.index for f in files}
+    meta.single = bool(c["single"])
+    meta.total_length = sum(f.length for f in files)
+    meta.num_pieces = len(pieces) // 20
+    return meta
 
 
 class TorrentStore:
     """State and disk operations for one registered torrent."""
 
-    def __init__(self, tdir, meta, pieces_ok, frecs):
+    def __init__(self, tdir, meta, pieces_ok, gens):
         self.dir = tdir
         self.meta = meta
         self.lock = threading.Lock()
         self.pieces_ok = pieces_ok      # bytearray of 0/1, len == num_pieces
-        self.frecs = frecs              # list[FileRec], len == len(meta.files)
+        self.gens = gens               # list[int] per file; 0 == no generation
+        self.verified = sum(pieces_ok)
         pl = meta.piece_length
-        self.franges = []               # per-file (first_piece, last_piece)
+        # Compact per-file piece ranges as raw 64-bit arrays (one Python int
+        # pair per file would retain ~100+ bytes/file of objects).
+        self.fr_first = array("q")
+        self.fr_last = array("q")
         for f in meta.files:
             if f.length == 0 or meta.num_pieces == 0:
-                self.franges.append((0, -1))
+                self.fr_first.append(0)
+                self.fr_last.append(-1)
             else:
-                self.franges.append((f.offset // pl,
-                                     (f.offset + f.length - 1) // pl))
+                self.fr_first.append(f.offset // pl)
+                self.fr_last.append((f.offset + f.length - 1) // pl)
         self.file_starts = [f.offset for f in meta.files]
+        # Immutable read snapshot: (pieces bytes, generation tuple, count).
+        self.snap = (bytes(self.pieces_ok), tuple(self.gens), self.verified)
+
+    def _publish_locked(self):
+        self.verified = sum(1 for v in self.pieces_ok if v)
+        self.snap = (bytes(self.pieces_ok), tuple(self.gens), self.verified)
 
     # ------------------------------------------------------------------ paths
     def data_dir(self):
@@ -95,7 +178,7 @@ class TorrentStore:
         return os.path.join(self.dir, "tmp")
 
     def data_path(self, idx, gen=None):
-        g = self.frecs[idx].gen if gen is None else gen
+        g = self.gens[idx] if gen is None else gen
         return os.path.join(self.data_dir(), "%d.%d" % (idx, g))
 
     def new_tmp(self, prefix):
@@ -103,13 +186,14 @@ class TorrentStore:
 
     # ------------------------------------------------------------------ state
     def state_bytes(self):
-        st = {
-            "version": 1,
-            "pieces_ok": base64.b64encode(bytes(self.pieces_ok)).decode("ascii"),
-            "files": [{"gen": r.gen, "uploaded": r.uploaded}
-                      for r in self.frecs],
-        }
-        return json.dumps(st, separators=(",", ":")).encode("ascii")
+        # Compact v2: raw piece flags as base64 plus a flat generation
+        # array (0 == never uploaded).  Serializes in a couple of ms even
+        # at 30k files.
+        return json.dumps({
+            "v": 2,
+            "p": base64.b64encode(bytes(self.pieces_ok)).decode("ascii"),
+            "g": self.gens,
+        }, separators=(",", ":")).encode("ascii")
 
     def commit_state_locked(self):
         _atomic_write(os.path.join(self.dir, "state.json"), self.state_bytes())
@@ -138,7 +222,7 @@ class TorrentStore:
         return out
 
     def file_verified(self, idx):
-        a, b = self.franges[idx]
+        a, b = self.fr_first[idx], self.fr_last[idx]
         if a > b:
             return True  # zero-length file: vacuously verified
         ok = self.pieces_ok
@@ -148,15 +232,14 @@ class TorrentStore:
         return True
 
     def verified_count(self):
-        return sum(1 for v in self.pieces_ok if v)
+        return self.verified
 
     # --------------------------------------------------------------- hashing
     def _hash_span_locked(self, p):
         """Hash piece *p* from current generation files. None if unreadable."""
         h = hashlib.sha1()
         for fi, foff, ln in self.piece_span(p):
-            rec = self.frecs[fi]
-            if rec.gen is None:
+            if self.gens[fi] == 0:
                 return None
             try:
                 fd = os.open(self.data_path(fi), os.O_RDONLY)
@@ -181,12 +264,12 @@ class TorrentStore:
         """Replace declared file *idx* with the fully received *tmp_path*.
 
         Recomputes every overlapping piece. Returns a result dict.
-        Caller must have streamed exactly the declared length into tmp_path.
+        Caller has streamed exactly the declared length into tmp_path.
         """
         meta = self.meta
         f = meta.files[idx]
         pl = meta.piece_length
-        a, b = self.franges[idx]
+        a, b = self.fr_first[idx], self.fr_last[idx]
 
         # Pieces fully inside the file's global range are hashed from the
         # tmp file (its bytes are exclusively ours) before taking the lock.
@@ -211,13 +294,12 @@ class TorrentStore:
                                         h.digest() == meta.piece_hash(p))
 
         with self.lock:
-            old_gen = self.frecs[idx].gen
-            new_gen = (old_gen or 0) + 1
+            old_gen = self.gens[idx]
+            new_gen = old_gen + 1
             final = self.data_path(idx, new_gen)
             os.rename(tmp_path, final)
             _fsync_dir(self.data_dir())
-            self.frecs[idx].gen = new_gen
-            self.frecs[idx].uploaded = True
+            self.gens[idx] = new_gen
             # Boundary pieces (at most two) may span neighbour files; hash
             # them from the now-current on-disk state for consistency with
             # any repairs committed while we were streaming.
@@ -229,7 +311,8 @@ class TorrentStore:
             for p, ok in inside_ok.items():
                 self.pieces_ok[p] = 1 if ok else 0
             self.commit_state_locked()
-            if old_gen is not None:
+            self._publish_locked()
+            if old_gen:
                 try:
                     os.unlink(self.data_path(idx, old_gen))
                 except OSError:
@@ -268,10 +351,9 @@ class TorrentStore:
             with open(tmp_path, "rb") as tf:
                 poff = 0
                 for fi, foff, ln in self.piece_span(p):
-                    rec = self.frecs[fi]
-                    if rec.gen is None:
-                        rec.gen = 1
-                        path = self.data_path(fi)
+                    if self.gens[fi] == 0:
+                        self.gens[fi] = 1
+                        path = self.data_path(fi, 1)
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                                      0o644)
                         os.ftruncate(fd, meta.files[fi].length)  # sparse
@@ -299,6 +381,7 @@ class TorrentStore:
                 _fsync_dir(self.data_dir())
             self.pieces_ok[p] = 1
             self.commit_state_locked()
+            self._publish_locked()
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -316,8 +399,7 @@ class TorrentStore:
         out = []
         try:
             for fi, foff, ln in self.piece_span(p):
-                rec = self.frecs[fi]
-                if rec.gen is None:
+                if self.gens[fi] == 0:
                     raise IOError("file %d has no data" % fi)
                 fd = os.open(self.data_path(fi), os.O_RDONLY)
                 out.append((fd, foff, ln))
@@ -329,8 +411,7 @@ class TorrentStore:
 
     def open_file_locked(self, idx):
         """Open the current generation of file *idx*; None if zero-length."""
-        rec = self.frecs[idx]
-        if rec.gen is None:
+        if self.gens[idx] == 0:
             if self.meta.files[idx].length == 0:
                 return None
             raise IOError("file %d has no data" % idx)
@@ -346,14 +427,16 @@ class Store:
         os.makedirs(self.tdir, exist_ok=True)
         self.lock = threading.Lock()
         self.torrents = {}  # info_hash_hex -> TorrentStore
+        self._raw_fp = {}   # sha1(raw torrent bytes) -> TorrentStore
         self._load_all()
+        malloc_trim()
 
     # -------------------------------------------------------------- startup
     def _load_all(self):
         for name in sorted(os.listdir(self.tdir)):
             path = os.path.join(self.tdir, name)
             if name.startswith(".tmp-") or name.endswith(".tmp"):
-                shutil.rmtree(path, ignore_errors=True)
+                _remove_tmp_entry(path)
                 continue
             if not os.path.isdir(path):
                 continue
@@ -362,6 +445,28 @@ class Store:
             except Exception as e:  # keep the daemon resident on corruption
                 log("WARNING: not loading %s: %s" % (name, e))
 
+    def _load_meta(self, path, name):
+        """Load meta from meta.json cache; fall back to parsing torrent."""
+        mcache = os.path.join(path, "meta.json")
+        if os.path.isfile(mcache):
+            try:
+                with open(mcache, "rb") as f:
+                    meta = meta_from_cache(f.read())
+                if meta.info_hash_hex == name:
+                    return meta
+                log("WARNING: meta cache hash mismatch for %s; reparsing"
+                    % name)
+            except Exception as e:
+                log("WARNING: meta cache unusable for %s: %s; reparsing"
+                    % (name, e))
+        tfile = os.path.join(path, "torrent")
+        with open(tfile, "rb") as f:
+            raw = f.read()
+        meta = parse_torrent(raw)
+        if meta.info_hash_hex != name:
+            raise ValueError("directory name does not match info_hash")
+        return meta
+
     def _load_one(self, name, path):
         tfile = os.path.join(path, "torrent")
         sfile = os.path.join(path, "state.json")
@@ -369,21 +474,27 @@ class Store:
             # registration was never acknowledged -> drop it
             shutil.rmtree(path, ignore_errors=True)
             return
-        with open(tfile, "rb") as f:
-            raw = f.read()
-        meta = parse_torrent(raw)
-        if meta.info_hash_hex != name:
-            raise ValueError("directory name does not match info_hash")
+        meta = self._load_meta(path, name)
         with open(sfile, "rb") as f:
             st = json.loads(f.read().decode("ascii"))
-        pieces_ok = bytearray(base64.b64decode(st["pieces_ok"]))
+        if st.get("v") == 2:
+            pieces_ok = bytearray(base64.b64decode(st["p"]))
+            gens = [int(g) for g in st.get("g", [])]
+            if len(pieces_ok) != meta.num_pieces or len(gens) != len(meta.files):
+                raise ValueError("state v2 geometry does not match torrent")
+        else:
+            pieces_ok = bytearray(base64.b64decode(st["pieces_ok"]))
+            gens = [int(rec.get("gen") or 0) for rec in st["files"]]
         if len(pieces_ok) != meta.num_pieces:
             raise ValueError("state piece count does not match torrent")
-        frecs = [FileRec(rec.get("gen"), bool(rec.get("uploaded")))
-                 for rec in st["files"]]
-        if len(frecs) != len(meta.files):
+        if len(gens) != len(meta.files):
             raise ValueError("state file count does not match torrent")
-        store = TorrentStore(path, meta, pieces_ok, frecs)
+        store = TorrentStore(path, meta, pieces_ok, gens)
+
+        # remove any atomic-write temp files left in the torrent directory
+        for fn in os.listdir(path):
+            if fn.startswith(".tmp-"):
+                _remove_tmp_entry(os.path.join(path, fn))
 
         # wipe half-written upload/repair buffers
         shutil.rmtree(store.tmp_dir(), ignore_errors=True)
@@ -392,79 +503,113 @@ class Store:
 
         # keep exactly the generations acknowledged by state.json
         keep = set()
-        for i, r in enumerate(frecs):
-            if r.gen is not None:
-                keep.add("%d.%d" % (i, r.gen))
+        for i, g in enumerate(gens):
+            if g:
+                keep.add("%d.%d" % (i, g))
         for fn in os.listdir(store.data_dir()):
             if fn not in keep:
                 os.unlink(os.path.join(store.data_dir(), fn))
 
         # if acknowledged data vanished from disk, drop the dangling state
         changed = False
-        for i, r in enumerate(frecs):
-            if r.gen is not None and not os.path.exists(store.data_path(i)):
-                r.gen = None
-                r.uploaded = False
-                a, b = store.franges[i]
+        for i, g in enumerate(gens):
+            if g and not os.path.exists(store.data_path(i, g)):
+                gens[i] = 0
+                a, b = store.fr_first[i], store.fr_last[i]
                 for p in range(a, b + 1):
                     store.pieces_ok[p] = 0
                 changed = True
         if changed:
             store.commit_state_locked()
+            store._publish_locked()
 
         self.torrents[name] = store
         log("loaded torrent %s (%d pieces, %d verified)"
-            % (name, meta.num_pieces, store.verified_count()))
+            % (name, meta.num_pieces, store.verified))
 
     # ----------------------------------------------------------- operations
     def register(self, raw):
         """Register a .torrent. Returns (meta, created). Idempotent."""
-        meta = parse_torrent(raw)  # raises TorrentError before any disk write
+        fp = hashlib.sha1(raw).digest()
+        with self.lock:
+            cached = self._raw_fp.get(fp)
+            if cached is not None and cached.meta.info_hash_hex \
+                    in self.torrents:
+                return cached.meta, False
+
+        # Validate before any disk write (raises TorrentError -> 400).
+        meta = parse_torrent(raw)
         ih = meta.info_hash_hex
+
         with self.lock:
             existing = self.torrents.get(ih)
             if existing is not None:
+                self._raw_fp[fp] = existing
                 return existing.meta, False
-            tdir = os.path.join(self.tdir, ih)
-            if os.path.exists(tdir):
-                # was skipped as corrupt at startup; replace it
-                shutil.rmtree(tdir, ignore_errors=True)
-            staging = os.path.join(self.tdir, ".tmp-" + uuid.uuid4().hex)
+
+        tdir = os.path.join(self.tdir, ih)
+        staging = os.path.join(self.tdir, ".tmp-" + uuid.uuid4().hex)
+        try:
             os.makedirs(os.path.join(staging, "data"))
             os.makedirs(os.path.join(staging, "tmp"))
             _atomic_write(os.path.join(staging, "torrent"), raw)
+            _atomic_write(os.path.join(staging, "meta.json"),
+                          meta_cache_bytes(meta))
             store = TorrentStore(
                 staging, meta, bytearray(meta.num_pieces),
-                [FileRec() for _ in meta.files])
+                [0] * len(meta.files))
             _atomic_write(os.path.join(staging, "state.json"),
                           store.state_bytes())
-            os.rename(staging, tdir)
-            _fsync_dir(self.tdir)
-            store.dir = tdir
-            self.torrents[ih] = store
-            log("registered torrent %s (%s, %d bytes, %d pieces)"
-                % (ih, meta.name, meta.total_length, meta.num_pieces))
-            return meta, True
+
+            with self.lock:
+                # re-check under the lock: a concurrent registration may
+                # have committed the same info_hash while we staged.
+                existing = self.torrents.get(ih)
+                if existing is not None:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    self._raw_fp[fp] = existing
+                    return existing.meta, False
+                if os.path.exists(tdir):
+                    # was skipped as corrupt at startup; replace it
+                    shutil.rmtree(tdir, ignore_errors=True)
+                os.rename(staging, tdir)
+                _fsync_dir(self.tdir)
+                store.dir = tdir
+                self.torrents[ih] = store
+                self._raw_fp[fp] = store
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        log("registered torrent %s (%s, %d bytes, %d pieces)"
+            % (ih, meta.name, meta.total_length, meta.num_pieces))
+        # Return parser/JSON churn pages to the OS so registering several
+        # large torrents does not leave the process RSS at the spike.
+        malloc_trim()
+        return meta, True
 
     def get(self, info_hash_hex):
         return self.torrents.get(info_hash_hex)
 
     def list(self):
+        with self.lock:
+            ihs = sorted(self.torrents)
         out = []
-        for ih in sorted(self.torrents):
+        for ih in ihs:
             st = self.torrents[ih]
-            with st.lock:
-                out.append({
-                    "info_hash": ih,
-                    "name": st.meta.name,
-                    "total_length": st.meta.total_length,
-                    "num_pieces": st.meta.num_pieces,
-                    "verified_pieces": st.verified_count(),
-                    "complete": st.verified_count() == st.meta.num_pieces,
-                })
+            verified = st.verified
+            out.append({
+                "info_hash": ih,
+                "name": st.meta.name,
+                "total_length": st.meta.total_length,
+                "num_pieces": st.meta.num_pieces,
+                "verified_pieces": verified,
+                "complete": verified == st.meta.num_pieces,
+            })
         return out
 
     def volume_stats(self):
+        with self.lock:
+            stores = list(self.torrents.values())
         allocated = 0
         apparent = 0
         for root, dirs, files in os.walk(self.dir):
@@ -480,7 +625,7 @@ class Store:
                     continue
                 allocated += s.st_blocks * 512
                 apparent += s.st_size
-        total = sum(st.meta.total_length for st in self.torrents.values())
+        total = sum(st.meta.total_length for st in stores)
         budget = int(total * 1.2) + 4 * 1024 * 1024
         return {
             "allocated_bytes": allocated,
@@ -488,5 +633,5 @@ class Store:
             "total_length": total,
             "budget_bytes": budget,
             "within_budget": allocated <= budget,
-            "torrents": len(self.torrents),
+            "torrents": len(stores),
         }
